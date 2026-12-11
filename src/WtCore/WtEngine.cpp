@@ -146,37 +146,25 @@ void WtEngine::on_tick(const char* stdCode, WTSTickData* curTick)
 	if (curTick->volume() == 0)
 		return;
 
-	std::string code = stdCode;
 	double price = curTick->price();
-	push_task([this, code, price]{
-		auto it = _pos_map.find(code);
-		if (it == _pos_map.end())
-			return;
+	if (strlen(stdCode) < MAX_INSTRUMENT_LENGTH)
+	{
+		//只写一格预分配的队列，后台线程批量取走；队列满了转存到溢出列表，不丢
+		_price_ring.push([stdCode, price](PriceUpdate& item) {
+			strcpy(item._code, stdCode);
+			item._price = price;
+		});
 
-		PosInfoPtr& pInfo = it->second;
-		SpinLock lock(pInfo->_mtx);
-		if (pInfo->_volume == 0)
-		{
-			pInfo->_dynprofit = 0;
-		}
-		else
-		{
-			WTSCommodityInfo* commInfo = get_commodity_info(code.c_str());
-			double dynprofit = 0;
-			for (auto pit = pInfo->_details.begin(); pit != pInfo->_details.end(); pit++)
-			{
-				DetailInfo& dInfo = *pit;
-				dInfo._profit = dInfo._volume*(price - dInfo._price)*commInfo->getVolScale()*(dInfo._long ? 1 : -1);
-				dynprofit += dInfo._profit;
-			}
-
-			pInfo->_dynprofit = dynprofit;
-		}
-	});
-
-	push_task([this]() {
-		update_fund_dynprofit();
-	});
+		start_task_thread();
+	}
+	else
+	{
+		std::string code = stdCode;
+		push_task([this, code, price]() {
+			update_pos_dynprofit(code.c_str(), price);
+			update_fund_dynprofit();
+		});
+	}
 }
 
 void WtEngine::update_fund_dynprofit()
@@ -1071,6 +1059,51 @@ void WtEngine::do_set_position(const char* stdCode, double qty, double curPx /* 
 	}
 }
 
+void WtEngine::update_pos_dynprofit(const char* stdCode, double price)
+{
+	auto it = _pos_map.find(stdCode);
+	if (it == _pos_map.end())
+		return;
+
+	PosInfoPtr& pInfo = it->second;
+	SpinLock lock(pInfo->_mtx);
+	if (pInfo->_volume == 0)
+	{
+		pInfo->_dynprofit = 0;
+	}
+	else
+	{
+		WTSCommodityInfo* commInfo = get_commodity_info(stdCode);
+		double dynprofit = 0;
+		for (auto pit = pInfo->_details.begin(); pit != pInfo->_details.end(); pit++)
+		{
+			DetailInfo& dInfo = *pit;
+			dInfo._profit = dInfo._volume*(price - dInfo._price)*commInfo->getVolScale()*(dInfo._long ? 1 : -1);
+			dynprofit += dInfo._profit;
+		}
+
+		pInfo->_dynprofit = dynprofit;
+	}
+}
+
+void WtEngine::drain_price_updates()
+{
+	//资金要逐笔更新：日内最高、最低净值供回撤风控使用，攒一批只算一次会漏掉批内的极值
+	_price_ring.drain([this](const PriceUpdate& item) {
+		update_pos_dynprofit(item._code, item._price);
+		update_fund_dynprofit();
+	});
+}
+
+void WtEngine::start_task_thread()
+{
+	std::call_once(_task_once, [this]() {
+		_thrd_task.reset(new StdThread([this]() {
+			task_loop();
+		}));
+	});
+}
+
 void WtEngine::push_task(TaskItem task)
 {
 	{
@@ -1079,12 +1112,7 @@ void WtEngine::push_task(TaskItem task)
 	}
 	
 
-	if (_thrd_task == NULL)
-	{
-		_thrd_task.reset(new StdThread([this]{
-			task_loop();
-		}));
-	}
+	start_task_thread();
 
 	_cond_task.notify_all();
 }
@@ -1093,12 +1121,15 @@ void WtEngine::task_loop()
 {
 	while (!_terminated)
 	{
+		drain_price_updates();
+
 		TaskQueue temp;
 		{
 			StdUniqueLock lock(_mtx_task);
 			if(_task_queue.empty())
 			{
-				_cond_task.wait(_mtx_task);
+				//最新价不再逐笔唤醒，最多等 1 毫秒再来取
+				_cond_task.wait_for(lock, std::chrono::milliseconds(1));
 				continue;
 			}
 

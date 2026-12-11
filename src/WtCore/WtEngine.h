@@ -24,6 +24,9 @@
 
 #include "../Share/BoostFile.hpp"
 #include "../Share/SpinMutex.hpp"
+#include "../Share/MpscRing.hpp"
+#include "../Includes/WTSMarcos.h"
+#include <mutex>
 
 
 NS_WTP_BEGIN
@@ -181,6 +184,12 @@ protected:
 
 	void		push_task(TaskItem task);
 
+	void		start_task_thread();
+
+	void		update_pos_dynprofit(const char* stdCode, double price);
+
+	void		drain_price_updates();
+
 	void		update_fund_dynprofit();
 
 	bool		init_riskmon(WTSVariant* cfg);
@@ -301,6 +310,15 @@ protected:
 	typedef wt_hashmap<std::string, double> PriceMap;
 	PriceMap		_price_map;
 
+	//热线程把最新价交给后台线程更新浮盈：预分配的无锁队列，不分配内存、不加锁、不唤醒
+	//要声明在 _thrd_task 前面：析构顺序和声明相反，队列不能比读它的线程先释放
+	typedef struct _PriceUpdate
+	{
+		char	_code[MAX_INSTRUMENT_LENGTH];
+		double	_price;
+	} PriceUpdate;
+	SpillRing<PriceUpdate, 4096>	_price_ring;
+
 	//后台任务线程, 把风控和资金, 持仓更新都放到这个线程里去
 	typedef std::queue<TaskItem>	TaskQueue;
 	StdThreadPtr	_thrd_task;
@@ -308,6 +326,8 @@ protected:
 	StdUniqueMutex	_mtx_task;
 	StdCondVariable	_cond_task;
 	bool			_terminated;
+	std::once_flag	_task_once;
+
 
 	typedef struct _RiskMonFactInfo
 	{
